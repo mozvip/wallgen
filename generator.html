@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Procedural Wall Generator</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #1a1a1a; font-family: monospace; }
+        #info {
+            position: absolute; top: 10px; left: 10px; color: #ccc;
+            font-size: 12px; pointer-events: none;
+            text-shadow: 0 0 4px #000;
+        }
+        #info b { color: #fff; }
+    </style>
+</head>
+<body>
+    <div id="info">
+        <b>Wall Generator</b><br>
+        Drag to orbit · scroll to zoom · right-drag to pan<br>
+        <span id="stats"></span>
+    </div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+            "lil-gui": "https://unpkg.com/lil-gui@0.19.2/dist/lil-gui.esm.js"
+        }
+    }
+    </script>
+
+    <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { ConvexGeometry } from 'three/addons/geometries/ConvexGeometry.js';
+    import GUI from 'lil-gui';
+
+    // --- Seeded RNG (mulberry32) ---
+    function mulberry32(a) {
+        return function () {
+            let t = (a += 0x6D2B79F5);
+            t = Math.imul(t ^ (t >>> 15), t | 1);
+            t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+    }
+    let rand = Math.random;
+    const rng = (a, b) => a + rand() * (b - a);
+
+    const colors = {
+        mode: 'multi',
+        single: { color: '#888888', variation: 0.05 },
+        p1: { color: '#888888', weight: 0.5, variation: 0.03 }, // grey
+        p2: { color: '#735940', weight: 0.3, variation: 0.07 }, // brown
+        p3: { color: '#5b734c', weight: 0.2, variation: 0.06 }, // moss
+    };
+
+    function hexToRgb(hex) {
+        const h = hex.replace('#', '');
+        return [
+            parseInt(h.slice(0, 2), 16) / 255,
+            parseInt(h.slice(2, 4), 16) / 255,
+            parseInt(h.slice(4, 6), 16) / 255,
+        ];
+    }
+
+    function randomStoneColor() {
+        const clamp = x => Math.max(0, Math.min(1, x));
+        if (colors.mode === 'single') {
+            const [br, bg, bb] = hexToRgb(colors.single.color);
+            const v = colors.single.variation;
+            return [clamp(br + rng(-v, v)), clamp(bg + rng(-v, v)), clamp(bb + rng(-v, v))];
+        }
+        const total = colors.p1.weight + colors.p2.weight + colors.p3.weight;
+        if (total <= 0) return [0.5, 0.5, 0.5];
+        const r = rand() * total;
+        const pick = r < colors.p1.weight
+            ? colors.p1
+            : r < colors.p1.weight + colors.p2.weight
+                ? colors.p2
+                : colors.p3;
+        const [br, bg, bb] = hexToRgb(pick.color);
+        const v = pick.variation;
+        return [clamp(br + rng(-v, v)), clamp(bg + rng(-v, v)), clamp(bb + rng(-v, v))];
+    }
+
+    // --- Method 1: row-based distorted-box stones ---
+    function generateStoneBox(w, h, d, noise) {
+        const verts = [];
+        const xs = [-w / 2, 0, w / 2];
+        const ys = [-h / 2, 0, h / 2];
+        const zs = [-d / 2, d / 2];
+        for (let i = 0; i < 3; i++) {
+            for (let j = 0; j < 3; j++) {
+                for (let k = 0; k < 2; k++) {
+                    const dx = rng(-noise, noise) * w;
+                    const dy = rng(-noise, noise) * h;
+                    const dz = rng(-noise, noise) * d;
+                    verts.push([xs[i] + dx, ys[j] + dy, zs[k] + dz]);
+                }
+            }
+        }
+        return verts;
+    }
+
+    function generateRowBased(p) {
+        const stones = [];
+        let y = 0, row = 0;
+        while (y < p.height) {
+            let x = 0;
+            if (row % 2 === 1) x = -rng(0.2, 0.5) * p.avgStoneW;
+            let rowH = p.avgStoneH * rng(0.8, 1.2);
+            if (y + rowH > p.height) rowH = p.height - y;
+            if (rowH < 0.05) break;
+            while (x < p.width) {
+                const sw = p.avgStoneW * rng(0.7, 1.3);
+                const sd = p.depth * rng(0.7, 1.0);
+                stones.push({
+                    position: [x + sw / 2, y + rowH / 2, rng(-0.05, 0.05)],
+                    vertices: generateStoneBox(sw, rowH, sd, p.noise),
+                    color: randomStoneColor(),
+                });
+                x += sw + p.mortar;
+            }
+            y += rowH + p.mortar;
+            row++;
+        }
+        return stones;
+    }
+
+    // --- Method 2: Voronoi (ray-marched bisector planes, clipped to box) ---
+    function fibonacciDirections(n) {
+        const dirs = [];
+        const golden = Math.PI * (3 - Math.sqrt(5));
+        for (let i = 0; i < n; i++) {
+            const y = 1 - (i / Math.max(n - 1, 1)) * 2;
+            const r = Math.sqrt(Math.max(0, 1 - y * y));
+            const theta = golden * i;
+            dirs.push([Math.cos(theta) * r, y, Math.sin(theta) * r]);
+        }
+        return dirs;
+    }
+
+    function rayBoxExit(px, py, pz, dx, dy, dz, w, h, d) {
+        let tMin = Infinity;
+        const EPS = 1e-9;
+        if (dx > EPS) tMin = Math.min(tMin, (w - px) / dx);
+        else if (dx < -EPS) tMin = Math.min(tMin, -px / dx);
+        if (dy > EPS) tMin = Math.min(tMin, (h - py) / dy);
+        else if (dy < -EPS) tMin = Math.min(tMin, -py / dy);
+        if (dz > EPS) tMin = Math.min(tMin, (d - pz) / dz);
+        else if (dz < -EPS) tMin = Math.min(tMin, -pz / dz);
+        return tMin;
+    }
+
+    function computeCellVerts(seeds, i, dirs, bw, bh, bd) {
+        const [px, py, pz] = seeds[i];
+        const verts = [];
+        for (const [dx, dy, dz] of dirs) {
+            let tMin = rayBoxExit(px, py, pz, dx, dy, dz, bw, bh, bd);
+            for (let j = 0; j < seeds.length; j++) {
+                if (j === i) continue;
+                const qx = seeds[j][0] - px;
+                const qy = seeds[j][1] - py;
+                const qz = seeds[j][2] - pz;
+                const denom = dx * qx + dy * qy + dz * qz;
+                if (denom <= 1e-9) continue;
+                const t = (qx * qx + qy * qy + qz * qz) / (2 * denom);
+                if (t > 0 && t < tMin) tMin = t;
+            }
+            if (tMin > 0 && tMin < Infinity) {
+                verts.push([dx * tMin, dy * tMin, dz * tMin]);
+            }
+        }
+        return verts;
+    }
+
+    function generateVoronoi(p) {
+        // Anisotropy: pre-scale Y so cells are stretched (aspectY > 1 → horizontal layers,
+        //   < 1 → vertical bands), then un-scale at the end.
+        const aspect = p.aspectY;
+        const bh = p.height * aspect;
+        const seeds = [];
+        for (let i = 0; i < p.numPoints; i++) {
+            seeds.push([rand() * p.width, rand() * bh, rand() * p.depth]);
+        }
+        const dirs = fibonacciDirections(p.numDirs);
+
+        // Lloyd's relaxation: iteratively move each seed toward its cell centroid.
+        for (let iter = 0; iter < p.lloydIter; iter++) {
+            const next = new Array(seeds.length);
+            for (let i = 0; i < seeds.length; i++) {
+                const verts = computeCellVerts(seeds, i, dirs, p.width, bh, p.depth);
+                if (verts.length < 4) { next[i] = seeds[i]; continue; }
+                let cx = 0, cy = 0, cz = 0;
+                for (const v of verts) { cx += v[0]; cy += v[1]; cz += v[2]; }
+                const n = verts.length;
+                next[i] = [seeds[i][0] + cx / n, seeds[i][1] + cy / n, seeds[i][2] + cz / n];
+            }
+            for (let i = 0; i < seeds.length; i++) seeds[i] = next[i];
+        }
+
+        const stones = [];
+        for (let i = 0; i < seeds.length; i++) {
+            const verts = computeCellVerts(seeds, i, dirs, p.width, bh, p.depth);
+            if (verts.length < 4) continue;
+            stones.push({
+                position: [seeds[i][0], seeds[i][1] / aspect, seeds[i][2] - p.depth / 2],
+                vertices: verts.map(v => [v[0], v[1] / aspect, v[2]]),
+                color: randomStoneColor(),
+            });
+        }
+        return stones;
+    }
+
+    // --- Method 3: Classic rectangular bond pattern ---
+    function generateClassic(p) {
+        const stones = [];
+        let y = 0, row = 0;
+        while (y < p.height) {
+            let rowH = p.classicH * rng(0.85, 1.15);
+            if (y + rowH > p.height) rowH = p.height - y;
+            if (rowH < 0.02) break;
+            let x = (row % 2 === 1) ? -p.classicW * p.classicOffset : 0;
+            while (x < p.width) {
+                const sw = p.classicW * rng(0.9, 1.1);
+                const sh = rowH;
+                const sd = p.depth * rng(1.0 - p.classicDepthVar, 1.0);
+                if (x + sw > 0 && x < p.width) {
+                    stones.push({
+                        position: [x + sw / 2, y + sh / 2, rng(-0.02, 0.02)],
+                        size: [sw - p.mortar, sh - p.mortar, sd],
+                        color: randomStoneColor(),
+                    });
+                }
+                x += sw + p.mortar;
+            }
+            y += rowH + p.mortar;
+            row++;
+        }
+        return stones;
+    }
+
+    // --- Method 4: BSP ashlar (recursive rectangle splits → cut-stone blocks) ---
+    function generateBSP(p) {
+        const cells = [];
+        const minS = p.bspMinSize;
+        function split(x, y, w, h, depth) {
+            const canSplitV = w >= minS * 2;
+            const canSplitH = h >= minS * 2;
+            if (depth >= p.bspMaxDepth || (!canSplitV && !canSplitH)) {
+                cells.push({ x, y, w, h });
+                return;
+            }
+            if (canSplitV && canSplitH && rand() < p.bspStopChance) {
+                cells.push({ x, y, w, h });
+                return;
+            }
+            const vertical = !canSplitH ? true
+                : !canSplitV ? false
+                : rand() < w / (w + h);
+            const t = rng(0.4, 0.6);
+            if (vertical) {
+                const sw = w * t;
+                split(x, y, sw, h, depth + 1);
+                split(x + sw, y, w - sw, h, depth + 1);
+            } else {
+                const sh = h * t;
+                split(x, y, w, sh, depth + 1);
+                split(x, y + sh, w, h - sh, depth + 1);
+            }
+        }
+        split(0, 0, p.width, p.height, 0);
+
+        const stones = [];
+        for (const c of cells) {
+            const sw = c.w - p.mortar;
+            const sh = c.h - p.mortar;
+            if (sw <= 0.02 || sh <= 0.02) continue;
+            const sd = p.depth * rng(0.7, 1.0);
+            stones.push({
+                position: [c.x + c.w / 2, c.y + c.h / 2, rng(-0.05, 0.05)],
+                vertices: generateStoneBox(sw, sh, sd, p.noise),
+                color: randomStoneColor(),
+            });
+        }
+        return stones;
+    }
+
+    // --- Scene ---
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x111111);
+
+    const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 1000);
+    camera.position.set(8, 6, 12);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(devicePixelRatio);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.3));
+    const dirLight = new THREE.DirectionalLight(0xfff5e6, 1.5);
+    dirLight.position.set(10, 14, 8);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(1024, 1024);
+    scene.add(dirLight);
+
+    const stoneGroup = new THREE.Group();
+    scene.add(stoneGroup);
+
+    const mortarMat = new THREE.MeshStandardMaterial({ color: '#1a1a1a', roughness: 1 });
+    let mortarMesh = null;
+
+    // --- Presets ---
+    const PRESETS = {
+        'Custom': null,
+        'Classic brick': { method: 'classic', classicW: 1.0, classicH: 0.4, classicOffset: 0.5 },
+        'Classic rubble': { method: 'classic', classicW: 0.8, classicH: 0.5, classicOffset: 0.3 },
+        'Inca cyclopean': { method: 'voronoi', numPoints: 40, lloydIter: 5, aspectY: 1.0 },
+        'Sedimentary rock': { method: 'voronoi', numPoints: 200, lloydIter: 0, aspectY: 3.0 },
+        'Castle ashlar': { method: 'bsp-ashlar', bspMinSize: 0.4, bspMaxDepth: 6, bspStopChance: 0.2 },
+    };
+    let presetCtrl = null;
+    let applyingPreset = false;
+
+    // --- Parameters ---
+    const params = {
+        preset: 'Custom',
+        method: 'voronoi',
+        width: 10,
+        height: 5,
+        depth: 0.6,
+        // row-based
+        avgStoneW: 1.2,
+        avgStoneH: 0.6,
+        noise: 0.15,
+        mortar: 0.02,
+        // classic
+        classicW: 1.0,
+        classicH: 0.4,
+        classicOffset: 0.5,
+        classicDepthVar: 0.15,
+        // voronoi
+        numPoints: 200,
+        numDirs: 80,
+        aspectY: 1.0,
+        lloydIter: 0,
+        // bsp ashlar
+        bspMinSize: 0.3,
+        bspMaxDepth: 8,
+        bspStopChance: 0.15,
+        // shared
+        seed: 12345,
+        showMortar: true,
+        mortarPosition: -0.05,
+        mortarColor: '#1a1a1a',
+        randomize: () => { params.seed = Math.floor(Math.random() * 1e6); seedCtrl.updateDisplay(); regenerate(); },
+    };
+
+    const statsEl = document.getElementById('stats');
+
+    function clearWall() {
+        for (const m of stoneGroup.children) {
+            m.geometry.dispose();
+            m.material.dispose();
+        }
+        stoneGroup.clear();
+    }
+
+    function updateMortar() {
+        if (mortarMesh) {
+            scene.remove(mortarMesh);
+            mortarMesh.geometry.dispose();
+            mortarMesh = null;
+        }
+        if (!params.showMortar) return;
+        const geo = new THREE.BoxGeometry(params.width + 0.5, params.height + 0.5, 0.1);
+        mortarMesh = new THREE.Mesh(geo, mortarMat);
+        mortarMesh.position.set(params.width / 2, params.height / 2, -params.depth / 2 + params.mortarPosition);
+        mortarMesh.receiveShadow = true;
+        scene.add(mortarMesh);
+    }
+
+    function regenerate() {
+        if (!applyingPreset && presetCtrl && params.preset !== 'Custom') {
+            params.preset = 'Custom';
+            presetCtrl.updateDisplay();
+        }
+        rand = mulberry32(params.seed);
+        clearWall();
+
+        const t0 = performance.now();
+        const stones = params.method === 'row-based' ? generateRowBased(params)
+            : params.method === 'voronoi' ? generateVoronoi(params)
+            : params.method === 'classic' ? generateClassic(params)
+            : generateBSP(params);
+
+        let built = 0;
+        for (const s of stones) {
+            let geo;
+            if (s.size) {
+                geo = new THREE.BoxGeometry(s.size[0], s.size[1], s.size[2]);
+            } else {
+                const pts = s.vertices.map(v => new THREE.Vector3(v[0], v[1], v[2]));
+                try {
+                    geo = new ConvexGeometry(pts);
+                } catch {
+                    continue;
+                }
+            }
+            const mat = new THREE.MeshStandardMaterial({
+                color: new THREE.Color(s.color[0], s.color[1], s.color[2]),
+                roughness: 0.85,
+                metalness: 0.1,
+                flatShading: true,
+            });
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.position.set(s.position[0], s.position[1], s.position[2]);
+            if (params.method === 'row-based' || params.method === 'bsp-ashlar') {
+                mesh.rotation.z = (rand() - 0.5) * 0.03;
+            }
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            stoneGroup.add(mesh);
+            built++;
+        }
+
+        updateMortar();
+        controls.target.set(params.width / 2, params.height / 2, 0);
+        controls.update();
+
+        const dt = (performance.now() - t0).toFixed(0);
+        statsEl.textContent = `${built} stones · ${params.method} · ${dt} ms`;
+    }
+
+    // --- GUI ---
+    const gui = new GUI({ title: 'Wall Generator' });
+
+    presetCtrl = gui.add(params, 'preset', Object.keys(PRESETS)).onChange(name => {
+        const preset = PRESETS[name];
+        if (!preset) return;
+        applyingPreset = true;
+        Object.assign(params, preset);
+        gui.controllersRecursive().forEach(c => c.updateDisplay());
+        updateFolders();
+        applyingPreset = false;
+    });
+
+    gui.add(params, 'method', ['row-based', 'voronoi', 'bsp-ashlar', 'classic']).onChange(updateFolders);
+
+    const wall = gui.addFolder('Wall size');
+    wall.add(params, 'width', 1, 30, 0.1).onFinishChange(regenerate);
+    wall.add(params, 'height', 1, 15, 0.1).onFinishChange(regenerate);
+    wall.add(params, 'depth', 0.1, 3, 0.05).onFinishChange(regenerate);
+
+    const blockFolder = gui.addFolder('Block shape (row-based + bsp)');
+    blockFolder.add(params, 'noise', 0, 0.5, 0.01).onFinishChange(regenerate);
+    blockFolder.add(params, 'mortar', 0, 0.2, 0.01).onFinishChange(regenerate);
+
+    const rowFolder = gui.addFolder('Row-based');
+    rowFolder.add(params, 'avgStoneW', 0.2, 3, 0.05).onFinishChange(regenerate);
+    rowFolder.add(params, 'avgStoneH', 0.2, 2, 0.05).onFinishChange(regenerate);
+
+    const voroFolder = gui.addFolder('Voronoi');
+    voroFolder.add(params, 'numPoints', 10, 600, 1).onFinishChange(regenerate);
+    voroFolder.add(params, 'numDirs', 20, 200, 1).onFinishChange(regenerate);
+    voroFolder.add(params, 'aspectY', 0.2, 5, 0.05).name('Y aspect (>1 layers)').onFinishChange(regenerate);
+    voroFolder.add(params, 'lloydIter', 0, 8, 1).name('Lloyd relax iters').onFinishChange(regenerate);
+
+    const bspFolder = gui.addFolder('BSP ashlar');
+    bspFolder.add(params, 'bspMinSize', 0.05, 2, 0.05).name('min block size').onFinishChange(regenerate);
+    bspFolder.add(params, 'bspMaxDepth', 1, 12, 1).name('max depth').onFinishChange(regenerate);
+    bspFolder.add(params, 'bspStopChance', 0, 0.5, 0.01).name('early-stop chance').onFinishChange(regenerate);
+
+    const classicFolder = gui.addFolder('Classic');
+    classicFolder.add(params, 'classicW', 0.3, 3, 0.05).name('stone width').onFinishChange(regenerate);
+    classicFolder.add(params, 'classicH', 0.2, 2, 0.05).name('stone height').onFinishChange(regenerate);
+    classicFolder.add(params, 'classicOffset', 0, 0.5, 0.05).name('row offset').onFinishChange(regenerate);
+    classicFolder.add(params, 'classicDepthVar', 0, 0.5, 0.01).name('depth variation').onFinishChange(regenerate);
+
+    const colorFolder = gui.addFolder('Colors');
+    colorFolder.add(colors, 'mode', ['single', 'multi']).name('palette mode').onChange(updateColorFolders);
+
+    const singleFolder = colorFolder.addFolder('Single palette');
+    singleFolder.addColor(colors.single, 'color').name('base').onFinishChange(regenerate);
+    singleFolder.add(colors.single, 'variation', 0, 0.2, 0.005).onFinishChange(regenerate);
+
+    const multiFolders = ['p1', 'p2', 'p3'].map((key, i) => {
+        const sub = colorFolder.addFolder(`Palette ${i + 1}`);
+        sub.addColor(colors[key], 'color').name('base').onFinishChange(regenerate);
+        sub.add(colors[key], 'weight', 0, 1, 0.01).onFinishChange(regenerate);
+        sub.add(colors[key], 'variation', 0, 0.2, 0.005).onFinishChange(regenerate);
+        sub.close();
+        return sub;
+    });
+
+    function updateColorFolders() {
+        singleFolder.show(colors.mode === 'single');
+        multiFolders.forEach(f => f.show(colors.mode === 'multi'));
+        regenerate();
+    }
+    updateColorFolders();
+
+    const seedFolder = gui.addFolder('Seed');
+    const seedCtrl = seedFolder.add(params, 'seed').name('seed').listen().onFinishChange(regenerate);
+    seedFolder.add(params, 'randomize').name('Random seed');
+    seedFolder.add(params, 'showMortar').onChange(updateMortar);
+    seedFolder.add(params, 'mortarPosition', -1, 0.5, 0.01).name('mortar depth').onChange(updateMortar);
+    seedFolder.addColor(params, 'mortarColor').name('mortar color').onChange(v => { mortarMat.color.set(v); });
+
+    function updateFolders() {
+        const isBlock = params.method === 'row-based' || params.method === 'bsp-ashlar';
+        blockFolder.show(isBlock);
+        rowFolder.show(params.method === 'row-based');
+        voroFolder.show(params.method === 'voronoi');
+        bspFolder.show(params.method === 'bsp-ashlar');
+        classicFolder.show(params.method === 'classic');
+        regenerate();
+    }
+    updateFolders();
+
+    // --- Loop ---
+    function animate() {
+        requestAnimationFrame(animate);
+        controls.update();
+        renderer.render(scene, camera);
+    }
+    animate();
+
+    addEventListener('resize', () => {
+        camera.aspect = innerWidth / innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(innerWidth, innerHeight);
+    });
+    </script>
+</body>
+</html>

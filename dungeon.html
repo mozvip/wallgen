@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Dungeon Crawler - Voronoi Stone Walls</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; }
+        #info {
+            position: absolute; top: 10px; left: 10px; color: #aaa;
+            font-family: monospace; font-size: 13px; pointer-events: none;
+        }
+        #minimap {
+            position: absolute; bottom: 10px; right: 10px;
+            background: rgba(0,0,0,0.7); border: 1px solid #555; padding: 4px;
+        }
+    </style>
+</head>
+<body>
+    <div id="info">WASD to move, Mouse to look, T to switch wall type | <span id="walltype">Voronoi</span></div>
+    <canvas id="minimap" width="150" height="150"></canvas>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { ConvexGeometry } from 'three/addons/geometries/ConvexGeometry.js';
+
+        // --- Scene Setup ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x050505);
+        scene.fog = new THREE.Fog(0x050505, 2, 12);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.05, 50);
+        camera.position.set(3, 1.2, 3); // Start in first walkable cell
+        camera.rotation.order = 'YXZ';
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.body.appendChild(renderer.domElement);
+
+        // --- Lighting (torch-like) ---
+        const ambientLight = new THREE.AmbientLight(0x222222, 0.5);
+        scene.add(ambientLight);
+
+        // Player torch (point light attached to camera)
+        const torchLight = new THREE.PointLight(0xffaa44, 2.0, 8, 1.5);
+        torchLight.castShadow = true;
+        torchLight.shadow.mapSize.set(512, 512);
+        camera.add(torchLight);
+        torchLight.position.set(0, 0, 0);
+        scene.add(camera);
+
+        // --- Floor material ---
+        const floorMaterial = new THREE.MeshStandardMaterial({
+            color: 0x2a2a2a,
+            roughness: 0.95,
+            metalness: 0.0,
+        });
+
+        // --- Stone material factory ---
+        function createStoneMaterial(rgb) {
+            return new THREE.MeshStandardMaterial({
+                color: new THREE.Color(rgb[0], rgb[1], rgb[2]),
+                roughness: 0.85,
+                metalness: 0.05,
+                flatShading: true
+            });
+        }
+
+        // --- Load Dungeon Data ---
+        let dungeonMap = null;
+        let tileSize = 2.0;
+        let wallTypeLabel = document.getElementById('walltype');
+
+        // Wall groups for toggling
+        const wallGroupVoronoi = new THREE.Group();
+        const wallGroupRowbased = new THREE.Group();
+        const cornerPillarGroup = new THREE.Group();
+        scene.add(wallGroupVoronoi);
+        scene.add(wallGroupRowbased);
+        scene.add(cornerPillarGroup);
+        wallGroupRowbased.visible = false;
+        let currentWallType = 'voronoi'; // 'voronoi' or 'rowbased'
+
+        function buildWallGroup(group, variants, segments, tileSize) {
+            segments.forEach(seg => {
+                const variantStones = variants[seg.variant];
+                const group2 = new THREE.Group();
+
+                variantStones.forEach(stoneData => {
+                    const points = stoneData.vertices.map(v =>
+                        new THREE.Vector3(v[0], v[1], v[2])
+                    );
+                    if (points.length < 4) return;
+
+                    try {
+                        const geo = new ConvexGeometry(points);
+                        const mat = createStoneMaterial(stoneData.color);
+                        const mesh = new THREE.Mesh(geo, mat);
+                        mesh.position.set(
+                            stoneData.position[0],
+                            stoneData.position[1],
+                            stoneData.position[2]
+                        );
+                        mesh.castShadow = true;
+                        mesh.receiveShadow = true;
+                        group2.add(mesh);
+                    } catch(e) { /* skip degenerate geometry */ }
+                });
+
+                // Position and rotate the wall segment
+                group2.position.set(seg.world_pos[0], seg.world_pos[1], seg.world_pos[2]);
+                group2.rotation.y = seg.rotation_y;
+                // Center the tile on X
+                group2.position.x -= tileSize / 2;
+
+                const wrapper = new THREE.Group();
+                wrapper.add(group2);
+                group.add(wrapper);
+            });
+        }
+
+        fetch('./dungeon_walls.json')
+            .then(r => r.json())
+            .then(data => {
+                const meta = data.metadata;
+                dungeonMap = meta.dungeon_map;
+                tileSize = meta.tile_size;
+                const wallDepth = meta.wall_depth;
+                const wallHeight = meta.wall_height;
+
+                // Create floor tiles for walkable cells
+                for (let row = 0; row < meta.grid_rows; row++) {
+                    for (let col = 0; col < meta.grid_cols; col++) {
+                        if (dungeonMap[row][col] === 0) {
+                            const floorGeo = new THREE.PlaneGeometry(tileSize, tileSize);
+                            const floor = new THREE.Mesh(floorGeo, floorMaterial);
+                            floor.rotation.x = -Math.PI / 2;
+                            floor.position.set(
+                                col * tileSize + tileSize / 2,
+                                0,
+                                row * tileSize + tileSize / 2
+                            );
+                            floor.receiveShadow = true;
+                            scene.add(floor);
+
+                            // Ceiling
+                            const ceiling = new THREE.Mesh(floorGeo.clone(), floorMaterial.clone());
+                            ceiling.material.color.set(0x1a1a1a);
+                            ceiling.rotation.x = Math.PI / 2;
+                            ceiling.position.set(
+                                col * tileSize + tileSize / 2,
+                                wallHeight,
+                                row * tileSize + tileSize / 2
+                            );
+                            scene.add(ceiling);
+                        }
+                    }
+                }
+
+                // Build both wall type groups
+                buildWallGroup(wallGroupVoronoi, data.tile_variants_voronoi, data.wall_segments, tileSize);
+                buildWallGroup(wallGroupRowbased, data.tile_variants_rowbased, data.wall_segments, tileSize);
+
+                // Corner pillars - fill the gaps where walls meet at grid vertices
+                const pillarMat = new THREE.MeshStandardMaterial({
+                    color: 0x3a3a3a,
+                    roughness: 0.9,
+                    metalness: 0.05,
+                    flatShading: true
+                });
+
+                data.corner_pillars.forEach(pillar => {
+                    const pillarGeo = new THREE.BoxGeometry(wallDepth, wallHeight, wallDepth);
+                    const mesh = new THREE.Mesh(pillarGeo, pillarMat);
+                    mesh.position.set(
+                        pillar.world_pos[0],
+                        wallHeight / 2,
+                        pillar.world_pos[2]
+                    );
+                    mesh.castShadow = true;
+                    mesh.receiveShadow = true;
+                    cornerPillarGroup.add(mesh);
+                });
+
+                // Position camera in the first open cell
+                for (let row = 0; row < meta.grid_rows; row++) {
+                    for (let col = 0; col < meta.grid_cols; col++) {
+                        if (dungeonMap[row][col] === 0) {
+                            camera.position.set(
+                                col * tileSize + tileSize / 2,
+                                1.2,
+                                row * tileSize + tileSize / 2
+                            );
+                            return;
+                        }
+                    }
+                }
+            })
+            .catch(err => console.error("Failed to load dungeon_walls.json:", err));
+
+        // --- First Person Controls ---
+        let moveForward = false, moveBackward = false, moveLeft = false, moveRight = false;
+        let yaw = 0, pitch = 0;
+        const moveSpeed = 3.0;
+        const playerRadius = 0.3;
+
+        document.addEventListener('keydown', e => {
+            switch(e.code) {
+                case 'KeyW': moveForward = true; break;
+                case 'KeyS': moveBackward = true; break;
+                case 'KeyA': moveLeft = true; break;
+                case 'KeyD': moveRight = true; break;
+                case 'KeyT':
+                    if (currentWallType === 'voronoi') {
+                        currentWallType = 'rowbased';
+                        wallGroupVoronoi.visible = false;
+                        wallGroupRowbased.visible = true;
+                        wallTypeLabel.textContent = 'Row-based';
+                    } else {
+                        currentWallType = 'voronoi';
+                        wallGroupVoronoi.visible = true;
+                        wallGroupRowbased.visible = false;
+                        wallTypeLabel.textContent = 'Voronoi';
+                    }
+                    break;
+            }
+        });
+        document.addEventListener('keyup', e => {
+            switch(e.code) {
+                case 'KeyW': moveForward = false; break;
+                case 'KeyS': moveBackward = false; break;
+                case 'KeyA': moveLeft = false; break;
+                case 'KeyD': moveRight = false; break;
+            }
+        });
+
+        renderer.domElement.addEventListener('click', () => {
+            renderer.domElement.requestPointerLock();
+        });
+
+        document.addEventListener('mousemove', e => {
+            if (document.pointerLockElement !== renderer.domElement) return;
+            yaw -= e.movementX * 0.002;
+            pitch -= e.movementY * 0.002;
+            pitch = Math.max(-Math.PI / 2.5, Math.min(Math.PI / 2.5, pitch));
+            camera.rotation.y = yaw;
+            camera.rotation.x = pitch;
+        });
+
+        function isWalkable(x, z) {
+            if (!dungeonMap) return false;
+            const col = Math.floor(x / tileSize);
+            const row = Math.floor(z / tileSize);
+            if (row < 0 || row >= dungeonMap.length || col < 0 || col >= dungeonMap[0].length) return false;
+            return dungeonMap[row][col] === 0;
+        }
+
+        function canMoveTo(x, z) {
+            // Check a circle of points around the player radius
+            for (let angle = 0; angle < Math.PI * 2; angle += Math.PI / 4) {
+                const cx = x + Math.cos(angle) * playerRadius;
+                const cz = z + Math.sin(angle) * playerRadius;
+                if (!isWalkable(cx, cz)) return false;
+            }
+            return true;
+        }
+
+        // --- Minimap ---
+        const minimapCanvas = document.getElementById('minimap');
+        const ctx = minimapCanvas.getContext('2d');
+
+        function drawMinimap() {
+            if (!dungeonMap) return;
+            const rows = dungeonMap.length;
+            const cols = dungeonMap[0].length;
+            const cellW = minimapCanvas.width / cols;
+            const cellH = minimapCanvas.height / rows;
+
+            ctx.clearRect(0, 0, minimapCanvas.width, minimapCanvas.height);
+
+            for (let r = 0; r < rows; r++) {
+                for (let c = 0; c < cols; c++) {
+                    ctx.fillStyle = dungeonMap[r][c] === 1 ? '#444' : '#111';
+                    ctx.fillRect(c * cellW, r * cellH, cellW - 0.5, cellH - 0.5);
+                }
+            }
+
+            // Player dot
+            const px = (camera.position.x / tileSize) * cellW;
+            const py = (camera.position.z / tileSize) * cellH;
+            ctx.fillStyle = '#0f0';
+            ctx.beginPath();
+            ctx.arc(px, py, 3, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Direction indicator
+            const dirLen = 6;
+            ctx.strokeStyle = '#0f0';
+            ctx.beginPath();
+            ctx.moveTo(px, py);
+            ctx.lineTo(px + Math.sin(-yaw) * dirLen, py - Math.cos(-yaw) * dirLen);
+            ctx.stroke();
+        }
+
+        // --- Animation Loop ---
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+
+            // Movement
+            const speed = moveSpeed * delta;
+            const dir = new THREE.Vector3();
+
+            if (moveForward) dir.z -= 1;
+            if (moveBackward) dir.z += 1;
+            if (moveLeft) dir.x -= 1;
+            if (moveRight) dir.x += 1;
+
+            if (dir.length() > 0) {
+                dir.normalize();
+                dir.applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+
+                const newX = camera.position.x + dir.x * speed;
+                const newZ = camera.position.z + dir.z * speed;
+
+                // Slide along walls
+                if (canMoveTo(newX, camera.position.z)) {
+                    camera.position.x = newX;
+                }
+                if (canMoveTo(camera.position.x, newZ)) {
+                    camera.position.z = newZ;
+                }
+            }
+
+            // Torch flicker
+            torchLight.intensity = 2.0 + Math.sin(Date.now() * 0.01) * 0.15 + Math.random() * 0.1;
+
+            drawMinimap();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
